@@ -1106,7 +1106,7 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
     if (d.params.irtVersion !== 3) { d.params.irtTables = Core.defaultIrtTables(); d.params.irtTable = Core.irtTable2026(); d.params.irtVersion = 3; }
     if (!d.params.irtTables) d.params.irtTables = Core.defaultIrtTables();
     Object.keys(Core.HR_SCHEMA).forEach(function (k) { d[k] = d[k] || []; });
-    ['vacations', 'leaves', 'attendance', 'reviews', 'holidays', 'remittances', 'history'].forEach(function (k) { d[k] = d[k] || []; });
+    ['vacations', 'leaves', 'attendance', 'punches', 'reviews', 'holidays', 'remittances', 'history'].forEach(function (k) { d[k] = d[k] || []; });
     d.payDrafts = d.payDrafts || {};
     d.params.reviewCriteria = d.params.reviewCriteria || [
       { id: 'obj', name: 'Objectivos', weight: 30 }, { id: 'prod', name: 'Produtividade', weight: 25 }, { id: 'tec', name: 'Competências técnicas', weight: 15 },
@@ -1386,6 +1386,65 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
     d.attendance.splice(i, 1);
     audit(d, ctx, 'Assiduidade removida', id);
   };
+  /* ----- Relógio de ponto electrónico (simulação: código + PIN no quiosque) ----- */
+  Core.punchAssign = function (d, ctx, empId, code, pin) {
+    var e = Core.findEmployee(d, empId);
+    if (!e) throw new Error('Colaborador não encontrado.');
+    code = String(code || '').trim(); pin = String(pin || '').trim();
+    if (!/^\d{3,8}$/.test(code)) throw new Error('O código de ponto deve ter 3 a 8 algarismos.');
+    if (!/^\d{4,6}$/.test(pin)) throw new Error('O PIN deve ter 4 a 6 algarismos.');
+    if (d.employees.some(function (x) { return x.id !== e.id && x.punchCode === code; })) throw new Error('Esse código já pertence a outro colaborador.');
+    e.punchCode = code; e.punchPin = pin;
+    audit(d, ctx, 'Ponto · código atribuído', e.name);
+    return e;
+  };
+  /* Atribui código e PIN aos colaboradores activos que ainda não têm. Devolve a lista para entregar a cada pessoa. */
+  Core.punchGenerate = function (d, ctx) {
+    var max = 1000, out = [];
+    d.employees.forEach(function (e) { var n = Number(e.punchCode); if (n > max) max = n; });
+    d.employees.filter(function (e) { return !e.termination && !e.punchCode; }).forEach(function (e) {
+      max++;
+      var pin = String(1000 + Math.floor(Math.random() * 9000)); /* protótipo: em produção, gerador criptográfico e PIN só em hash */
+      e.punchCode = String(max); e.punchPin = pin;
+      out.push({ name: e.name, code: e.punchCode, pin: pin });
+    });
+    if (out.length) audit(d, ctx, 'Ponto · códigos gerados', out.length + ' colaborador(es)');
+    return out;
+  };
+  /* Marcação: a 1.ª do dia é entrada, a 2.ª saída, e assim sucessivamente. O registo de presença
+     usa a primeira e a última marcação do dia e é recalculado a cada nova marcação. */
+  Core.punchClock = function (d, ctx, inp) {
+    Core.ensureHR(d);
+    d.punches = d.punches || []; d.punchFails = d.punchFails || {};
+    var code = String(inp.code || '').trim(), now = Number(inp.nowMs) || Date.now();
+    var f = d.punchFails[code];
+    if (f && f.until && f.until > now) throw new Error('Código bloqueado por tentativas falhadas. Tente daqui a alguns minutos.');
+    var e = d.employees.find(function (x) { return x.punchCode && x.punchCode === code && !x.termination; });
+    if (!e || String(e.punchPin) !== String(inp.pin || '')) {
+      f = d.punchFails[code] = f || { n: 0, until: 0 };
+      f.n++; if (f.n >= 5) { f.n = 0; f.until = now + 5 * 60000; }
+      throw new Error('Código ou PIN inválido.');
+    }
+    delete d.punchFails[code];
+    if (!Core.isISO(inp.date) || !/^\d{2}:\d{2}$/.test(inp.time || '')) throw new Error('Data ou hora inválida.');
+    var day = d.punches.filter(function (p) { return p.empId === e.id && p.date === inp.date; }).sort(function (a, b) { return a.time < b.time ? -1 : 1; });
+    if (day.length && (hm(inp.time) - hm(day[day.length - 1].time)) * 60 < 1) throw new Error('Marcação repetida: aguarde pelo menos 1 minuto.');
+    if (d.attendance.some(function (a) { return a.empId === e.id && a.date === inp.date && !a.auto; })) throw new Error('Já existe um registo manual de presença neste dia. Peça ao RH para o corrigir.');
+    var p = { id: uid(d), empId: e.id, date: inp.date, time: inp.time, source: 'quiosque' };
+    d.punches.push(p);
+    var all = day.concat([p]), type = all.length % 2 === 1 ? 'entrada' : 'saída';
+    if (all.length >= 2) {
+      var old = d.attendance.filter(function (a) { return a.empId === e.id && a.date === inp.date && a.auto; });
+      d.attendance = d.attendance.filter(function (a) { return old.indexOf(a) < 0; });
+      try {
+        var rec = Core.logAttendance(d, ctx, { empId: e.id, date: inp.date, in: all[0].time, out: all[all.length - 1].time });
+        rec.auto = true; rec.source = 'ponto';
+      } catch (err) { d.punches.pop(); d.attendance = d.attendance.concat(old); throw err; }
+    }
+    audit(d, ctx, 'Ponto', e.name + ' · ' + type + ' ' + inp.time);
+    return { name: e.name, type: type, time: inp.time, date: inp.date, count: all.length };
+  };
+
   /* Folha de ponto mensal de um colaborador: uma linha por dia do mês, com o estado do dia. */
   Core.timesheet = function (d, empId, month) {
     var e = Core.findEmployee(d, empId), last = Core.lastDayOfMonth(month), rows = [];
@@ -1398,6 +1457,10 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
       var out = e && (x < e.admission || (e.termination && x > e.termination.date));
       var note = out ? 'Fora do vínculo' : vc ? 'Férias' : lv ? ((Core.LEAVE_TYPES.find(function (t) { return t.id === lv.type; }) || {}).name || 'Licença') : kind === 'feriado' ? 'Feriado' : kind === 'descanso' ? 'Descanso' : a ? '' : 'Sem registo';
       var r = { date: x, weekday: WD[parseISO(x).getDay()], kind: kind, in: a ? a.in : '', out: a ? a.out : '', worked: a ? a.worked : 0, late: a ? a.late : 0, ot: a ? a.ot : 0, ot75: a ? a.ot75 : 0, note: note };
+      if (!a) { /* entrada marcada no relógio mas ainda sem saída */
+        var pp = (d.punches || []).filter(function (q) { return q.empId === empId && q.date === x; });
+        if (pp.length) { r.in = pp[0].time; r.note = 'Saída em falta'; }
+      }
       if (a) { tot.days++; tot.worked += a.worked; tot.late += a.late; tot.ot += a.ot; tot.ot75 += a.ot75; }
       rows.push(r);
     }
@@ -2152,6 +2215,7 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
       birth: '1990-12-10', nationality: 'Angolana', phone: '923000001', email: 'maria@exemplo.ao', iban: 'AO06004000010000000010149', inssNo: '100200300', bank: 'Banco Exemplo', education: 'Licenciatura em Contabilidade' });
     var joao = Core.addEmployee(d, ctx, { name: 'João Kiala', doc: '000654321LA042', base: 180000, allowances: { meal: 25000, transport: 20000 }, deptId: dA.id, positionId: pS.id, admission: ago(200), contract: 'termo', endDate: Core.addDays(T, 20),
       termReason: 'Acréscimo excepcional e temporário de actividade (exemplo)', birth: '1996-06-02', phone: '923000002', iban: 'AO06004000010000000020249', inssNo: '100200301' });
+    maria.punchCode = '1001'; maria.punchPin = '1234'; joao.punchCode = '1002'; joao.punchPin = '4321'; /* demonstração do relógio de ponto */
     d.departments.find(function (x) { return x.id === dF.id; }).head = maria.id;
     try { Core.requestVacation(d, ctx, maria.id, { start: ago(150), end: Core.addDays(ago(150), 11) }); } catch (e) { /* demonstração: ignora se cruzar o ano */ }
     try { Core.requestVacation(d, ctx, joao.id, { start: Core.addDays(T, 40), end: Core.addDays(T, 44), status: 'pedida' }); } catch (e) { /* ignora */ }
@@ -2381,6 +2445,7 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
     pg('recrutamento', 'Recrutamento', 'RH · Pessoas', pageRecrut, ['admin', 'rh', 'gestor'], W_RH),
     pg('documentos', 'Documentos', 'RH · Pessoas', pageDocs, W_RH, W_RH),
     pg('assiduidade', 'Assiduidade e horas extra', 'RH · Tempo', pageAssid, R_ALL, ['admin', 'rh', 'gestor']),
+    pg('ponto', 'Relógio de ponto', 'RH · Tempo', pagePonto, R_ALL.concat(['trabalhador']), ['admin', 'rh', 'contabilista', 'gestor', 'trabalhador']),
     pg('licencas', 'Faltas e licenças', 'RH · Tempo', pageLicencas, R_ALL, W_RH),
     pg('ferias', 'Férias', 'RH · Tempo', pageFerias, R_ALL, ['admin', 'rh', 'gestor']),
     pg('calendario', 'Calendário e feriados', 'RH · Tempo', pageCalend, R_ALL, W_RH),
@@ -2850,6 +2915,38 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
   }
 
   /* ----- Assiduidade ----- */
+  /* ----- Relógio de ponto (quiosque) ----- */
+  function nowParts() {
+    var n = new Date(), p2 = function (x) { return (x < 10 ? '0' : '') + x; };
+    return { date: n.getFullYear() + '-' + p2(n.getMonth() + 1) + '-' + p2(n.getDate()), time: p2(n.getHours()) + ':' + p2(n.getMinutes()), full: p2(n.getHours()) + ':' + p2(n.getMinutes()) + ':' + p2(n.getSeconds()), ms: n.getTime() };
+  }
+  setInterval(function () { var el = document.getElementById('punch-clock'); if (el) el.textContent = nowParts().full; }, 1000);
+  function pagePonto() {
+    var d = D(), np = nowParts(), staff = ['admin', 'rh'].indexOf(state.role) >= 0, canSee = ['admin', 'rh', 'gestor'].indexOf(state.role) >= 0;
+    var last = ui.lastPunch ? '<div class="hint ok" role="status" style="font-size:18px"><strong>' + esc(ui.lastPunch.name) + '</strong>: ' + esc(ui.lastPunch.type) + ' registada às <strong>' + esc(ui.lastPunch.time) + '</strong>.</div>' : '';
+    var kiosk = '<div style="text-align:center;margin:8px 0 16px"><div id="punch-clock" style="font-size:48px;font-weight:700;font-variant-numeric:tabular-nums">' + np.full + '</div><div class="muted">' + fdate(np.date) + '</div></div>' + last +
+      '<form class="form" data-form="punch" novalidate><div class="grid g3">' +
+      field('pk-c', 'Código do colaborador', '<input id="pk-c" type="text" name="code" inputmode="numeric" autocomplete="off" autofocus>') +
+      field('pk-p', 'PIN', '<input id="pk-p" type="password" name="pin" inputmode="numeric" autocomplete="off">') +
+      '<div style="align-self:end"><button class="btn btn-primary" type="submit" style="width:100%;font-size:18px">Marcar ponto</button></div></div></form>' +
+      '<p class="muted">A primeira marcação do dia é a entrada, a segunda a saída, e assim por diante. A hora é a do dispositivo. Simulação de relógio: em produção a hora vem do servidor.</p>';
+    var out = pgHead('Relógio de ponto', 'Registe a entrada e a saída com o código e o PIN. A presença é criada e actualizada automaticamente em Assiduidade e na folha de ponto.') + card('Marcar ponto', kiosk);
+    if (canSee) {
+      var rows = (d.punches || []).filter(function (p) { return p.date === np.date; }).sort(function (a, b) { return a.time < b.time ? 1 : -1; }).map(function (p) { return '<tr><td>' + esc(refName('employees', p.empId)) + '</td><td class="mono">' + esc(p.time) + '</td><td>' + esc(p.source) + '</td></tr>'; });
+      out += card('Marcações de hoje', table([['Colaborador'], ['Hora'], ['Origem']], rows, '', 'Ainda sem marcações hoje.'));
+    }
+    if (staff) {
+      var emps = activeEmps(), crow = emps.map(function (e) { return '<tr><td>' + esc(e.name) + '</td><td class="mono">' + esc(e.punchCode || '—') + '</td><td>' + (e.punchPin ? pill('ok', 'Definido') : pill('warn', 'Em falta')) + '</td></tr>'; });
+      out += card('Códigos e PINs (RH)', table([['Colaborador'], ['Código'], ['PIN']], crow, '', 'Sem colaboradores activos.') +
+        '<div class="actions"><button class="btn btn-primary" type="button" data-action="punch-gen">Gerar códigos e PINs em falta</button></div>' +
+        '<form class="form" data-form="punch-set" novalidate><div class="grid g4">' + field('ps-e', 'Colaborador', '<select id="ps-e" name="empId">' + empOptions(emps) + '</select>') +
+        field('ps-c', 'Código (3 a 8 algarismos)', '<input id="ps-c" type="text" name="code" inputmode="numeric" autocomplete="off">') +
+        field('ps-p', 'Novo PIN (4 a 6 algarismos)', '<input id="ps-p" type="password" name="pin" inputmode="numeric" autocomplete="off">') +
+        '<div style="align-self:end"><button class="btn" type="submit">Guardar</button></div></div></form>' +
+        '<p class="muted">Protótipo: os PINs ficam guardados no navegador. Em produção ficam só em hash no servidor, e o relógio físico envia a marcação por API.</p>');
+    }
+    return out;
+  }
   /* Folha de ponto para imprimir: uma linha por dia, totais e espaço para assinaturas. */
   function timesheetHTML(e, m) {
     var d = D(), c = C(), ts = Core.timesheet(d, e.id, m), t = ts.totals;
@@ -3337,6 +3434,12 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
   HRU.click = function (a, el, id, d) {
     var m = el.dataset.month;
     switch (a) {
+      case 'punch-gen': {
+        if (['admin', 'rh'].indexOf(state.role) < 0) { toast('Só o RH ou o Administrador gere códigos de ponto.', 'bad'); break; }
+        var gen = run(function () { return Core.punchGenerate(d, ctx()); }, null);
+        if (gen) openDialog('Códigos de ponto gerados', gen.length ? '<p>Entregue a cada colaborador o seu código e PIN. Esta lista não volta a mostrar os PINs gerados.</p>' + table([['Colaborador'], ['Código'], ['PIN']], gen.map(function (g) { return '<tr><td>' + esc(g.name) + '</td><td class="mono">' + esc(g.code) + '</td><td class="mono">' + esc(g.pin) + '</td></tr>'; })) + '<div class="actions no-print"><button class="btn" type="button" data-action="print-doc">Imprimir</button><button class="btn btn-primary" type="button" data-action="close-dialog">Fechar</button></div>' : '<p>Todos os colaboradores activos já têm código e PIN.</p>');
+        break;
+      }
       case 'timesheet': { var et = Core.findEmployee(d, id); if (et) openDialog('Folha de ponto · ' + et.name, timesheetHTML(et, m), true); break; }
       case 'ficha': { var e = Core.findEmployee(d, id); if (e) openDialog('Ficha · ' + e.name, fichaHTML(e), true); break; }
       case 'copy-contract': { var ec = Core.findEmployee(d, id); if (ec) copyText(Core.contractText(d, C(), ec), 'Minuta de contrato'); break; }
@@ -3382,6 +3485,12 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
       case 'renew': runClose(function () { return Core.renewContract(d, ctx(), id, v); }, 'Contrato renovado.'); break;
       case 'hire': runClose(function () { return Core.hireCandidate(d, ctx(), id, { base: num(v.base), doc: v.doc, admission: v.admission, contract: v.contract, endDate: v.endDate, termReason: v.termReason }); }, 'Candidato contratado e admitido.'); break;
       case 'remit': { var p = id.split('|'); runClose(function () { return Core.addRemittance(d, ctx(), { kind: p[0], month: p[1], amount: num(v.amount), date: v.date, ref: v.ref }); }, 'Entrega registada e contabilizada.'); break; }
+      case 'punch': {
+        var np = nowParts(), pr = run(function () { return Core.punchClock(d, ctx(), { code: v.code, pin: v.pin, date: np.date, time: np.time, nowMs: np.ms }); }, null);
+        if (pr) { ui.lastPunch = pr; toast(pr.name + ': ' + pr.type + ' às ' + pr.time, 'ok'); render(); } else { var pi = $('#pk-p'); if (pi) pi.value = ''; }
+        break;
+      }
+      case 'punch-set': run(function () { return Core.punchAssign(d, ctx(), v.empId, v.code, v.pin); }, 'Código e PIN guardados.'); break;
       case 'attendance': run(function () { return Core.logAttendance(d, ctx(), v); }, 'Presença registada.'); break;
       case 'leave': run(function () { return Core.addLeave(d, ctx(), { empId: v.empId, type: v.type, start: v.start, end: v.end, note: v.note, proof: v.proof === '1' }); }, 'Registo efectuado.'); break;
       case 'holiday': run(function () { Core.addHoliday(d, ctx(), v); return true; }, 'Feriado adicionado.'); break;

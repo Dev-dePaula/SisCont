@@ -129,3 +129,82 @@ test('Folha de ponto: uma linha por dia, estados e totais', () => {
   assert.equal(by('2026-06-06').note, 'Descanso');
   assert.equal(by('2026-06-05').note, 'Sem registo');
 });
+
+function dPonto() {
+  const d = D();
+  d.employees = [{ id: 'e1', name: 'Ana', admission: '2026-01-01', punchCode: '1001', punchPin: '1234' }];
+  d.attendance = []; d.leaves = []; d.vacations = []; d.accounts = d.accounts || []; d.audit = [];
+  return d;
+}
+const ctx = { user: 'teste', role: 'admin' };
+const punch = (d, o) => Core.punchClock(d, ctx, Object.assign({ code: '1001', pin: '1234', date: '2026-06-02', time: '08:00', nowMs: 1 }, o));
+
+test('Ponto: entrada, saída e criação automática da presença', () => {
+  const d = dPonto();
+  assert.equal(punch(d, { time: '08:00' }).type, 'entrada');
+  assert.equal(d.attendance.length, 0);
+  assert.equal(punch(d, { time: '18:00' }).type, 'saída');
+  assert.equal(d.attendance.length, 1);
+  const a = d.attendance[0];
+  assert.equal(a.in, '08:00'); assert.equal(a.out, '18:00');
+  assert.equal(a.worked, 9); assert.equal(a.ot, 1); assert.equal(a.auto, true);
+});
+
+test('Ponto: nova marcação recalcula o registo sem duplicar', () => {
+  const d = dPonto();
+  punch(d, { time: '08:00' }); punch(d, { time: '12:00' }); punch(d, { time: '13:00' }); punch(d, { time: '17:00' });
+  assert.equal(d.attendance.length, 1);
+  assert.equal(d.attendance[0].out, '17:00');
+});
+
+test('Ponto: PIN errado e código desconhecido são recusados com a mesma mensagem', () => {
+  const d = dPonto();
+  assert.throws(() => punch(d, { pin: '0000' }), /inválido/);
+  assert.throws(() => punch(d, { code: '9999' }), /inválido/);
+  assert.equal(d.punches.length, 0);
+});
+
+test('Ponto: bloqueia o código após 5 tentativas falhadas', () => {
+  const d = dPonto();
+  for (let i = 0; i < 5; i++) assert.throws(() => punch(d, { pin: '0000', nowMs: 1000 }), /inválido/);
+  assert.throws(() => punch(d, { nowMs: 2000 }), /bloqueado/);
+  assert.doesNotThrow(() => punch(d, { nowMs: 1000 + 6 * 60000 }));
+});
+
+test('Ponto: recusa marcação repetida no mesmo minuto', () => {
+  const d = dPonto();
+  punch(d, { time: '08:00' });
+  assert.throws(() => punch(d, { time: '08:00' }), /repetida/);
+});
+
+test('Ponto: dia de férias recusa a marcação e não deixa lixo', () => {
+  const d = dPonto();
+  d.vacations = [{ empId: 'e1', status: 'aprovada', start: '2026-06-02', end: '2026-06-02' }];
+  punch(d, { time: '08:00' });
+  assert.throws(() => punch(d, { time: '17:00' }));
+  assert.equal(d.punches.length, 1);
+  assert.equal(d.attendance.length, 0);
+});
+
+test('Ponto: não sobrepõe registo manual', () => {
+  const d = dPonto();
+  d.attendance = [{ id: 'm', empId: 'e1', date: '2026-06-02', in: '08:00', out: '17:00', worked: 8, late: 0, ot: 0, ot75: 0, kind: 'util' }];
+  assert.throws(() => punch(d, {}), /manual/);
+});
+
+test('Ponto: colaborador cessado não marca; códigos únicos; geração', () => {
+  const d = dPonto();
+  d.employees.push({ id: 'e2', name: 'Rui', admission: '2026-01-01' }, { id: 'e3', name: 'Eva', admission: '2026-01-01', termination: { date: '2026-03-01' } });
+  assert.throws(() => Core.punchAssign(d, ctx, 'e2', '1001', '5555'), /outro colaborador/);
+  assert.throws(() => Core.punchAssign(d, ctx, 'e2', '12', '5555'), /algarismos/);
+  const g = Core.punchGenerate(d, ctx);
+  assert.equal(g.length, 1); assert.equal(g[0].code, '1002'); assert.match(g[0].pin, /^\d{4}$/);
+  assert.equal(Core.punchGenerate(d, ctx).length, 0);
+});
+
+test('Folha de ponto mostra a entrada marcada sem saída', () => {
+  const d = dPonto();
+  punch(d, { time: '08:05' });
+  const r = Core.timesheet(d, 'e1', '2026-06').rows.find(x => x.date === '2026-06-02');
+  assert.equal(r.in, '08:05'); assert.equal(r.note, 'Saída em falta');
+});
