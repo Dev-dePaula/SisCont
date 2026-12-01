@@ -202,6 +202,13 @@ dialog::backdrop { background: rgba(8, 14, 20, .55); }
   h1 { font-size: 24px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+.nav-toggle { display: flex; width: 100%; justify-content: space-between; align-items: center; background: none; border: 0; cursor: pointer; text-align: left; font: inherit; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; font-weight: 600; padding: 8px 8px 4px; margin: 10px 0 0; }
+.nav-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 14px; }
+.tabs a { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); text-decoration: none; font-size: 14px; }
+.tabs a:hover { background: var(--surface-2); }
+.tabs a[aria-current="page"] { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+@media (max-width: 760px) { .tabs { flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; } }
 .kiosk .sidebar, .kiosk .topbar, .kiosk .banner { display: none !important; }
 .kiosk .app { display: block; }
 .kiosk #main { max-width: 640px; margin: 0 auto; padding: 24px 16px; }
@@ -3441,6 +3448,7 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
   HRU.click = function (a, el, id, d) {
     var m = el.dataset.month;
     switch (a) {
+      case 'nav-toggle': { ui.navOpen = ui.navOpen || {}; ui.navOpen[el.dataset.sec] = !ui.navOpen[el.dataset.sec]; renderNav(); break; }
       case 'punch-gen': {
         if (['admin', 'rh'].indexOf(state.role) < 0) { toast('Só o RH ou o Administrador gere códigos de ponto.', 'bad'); break; }
         var gen = run(function () { return Core.punchGenerate(d, ctx()); }, null);
@@ -3630,15 +3638,61 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
   }
 
   /* ---------- navegação e renderização ---------- */
+  /* Menu: secções recolhíveis; cada entrada agrupa páginas parentes, que aparecem como separadores. */
+  var NAV = [
+    { label: '', items: [{ label: 'Painel', tabs: ['painel'] }] },
+    { label: 'Contabilidade', items: [
+      { label: 'Operação', tabs: ['facturacao', 'compras', 'lancamentos'] },
+      { label: 'Impostos', tabs: ['iva', 'imposto', 'saft'] },
+      { label: 'Plano e relatórios', tabs: ['plano', 'relatorios'] }] },
+    { label: 'Recursos Humanos', items: [
+      { label: 'Painel de RH', tabs: ['rhpainel', 'indicadores'] },
+      { label: 'Colaboradores', tabs: ['colaboradores', 'organizacao'] },
+      { label: 'Contratação', tabs: ['recrutamento', 'contratos', 'documentos'] },
+      { label: 'Tempo e ausências', tabs: ['assiduidade', 'ponto', 'licencas', 'ferias', 'calendario'] },
+      { label: 'Salários', tabs: ['salarios', 'mapas', 'simulador', 'rescisao'] },
+      { label: 'Desempenho e formação', tabs: ['desempenho', 'formacao'] },
+      { label: 'Saúde e disciplina', tabs: ['sst', 'disciplina'] },
+      { label: 'Atendimento', tabs: ['pedidos', 'assistente'] },
+      { label: 'Portal do trabalhador', tabs: ['portal'] }] },
+    { label: 'Sistema', items: [{ label: 'Sistema', tabs: ['acessos', 'auditoria', 'parametros', 'nuvem'] }] }
+  ];
+  /* Páginas que não constem do menu acima ficam numa secção "Outros", para nunca desaparecerem. */
+  function navModel() {
+    var used = {}, model = NAV.map(function (sec) {
+      return { label: sec.label, items: sec.items.map(function (it) {
+        var tabs = it.tabs.map(pageById).filter(function (p) { return p && canRead(p); });
+        it.tabs.forEach(function (t) { used[t] = 1; });
+        return { label: it.label, tabs: tabs };
+      }).filter(function (it) { return it.tabs.length; }) };
+    }).filter(function (sec) { return sec.items.length; });
+    var rest = PAGES.filter(function (p) { return !used[p.id] && canRead(p); });
+    if (rest.length) model.push({ label: 'Outros', items: rest.map(function (p) { return { label: p.label, tabs: [p] }; }) });
+    return model;
+  }
   function renderNav() {
-    var groups = {}, order = [];
-    PAGES.filter(canRead).forEach(function (p) { if (!groups[p.group]) { groups[p.group] = []; order.push(p.group); } groups[p.group].push(p); });
     var warn = Core.checks(D(), C(), today()).filter(function (k) { return k.status !== 'ok' && k.id !== 'cert'; }).length;
-    $('#nav').innerHTML = order.map(function (g) {
-      return '<div class="nav-title">' + esc(g) + '</div><ul class="nav-group">' + groups[g].map(function (p) {
-        return '<li><a class="nav-link" href="#' + p.id + '"' + (p.id === currentPage ? ' aria-current="page"' : '') + '><span>' + esc(p.label) + '</span>' + (p.id === 'painel' && warn ? '<span class="nav-badge" title="Pendências de conformidade">' + warn + '</span>' : '') + '</a></li>';
+    ui.navOpen = ui.navOpen || {};
+    $('#nav').innerHTML = navModel().map(function (sec) {
+      var hasCur = sec.items.some(function (it) { return it.tabs.some(function (p) { return p.id === currentPage; }); });
+      var open = !sec.label || hasCur || ui.navOpen[sec.label];
+      var items = '<ul class="nav-group">' + sec.items.map(function (it) {
+        var cur = it.tabs.some(function (p) { return p.id === currentPage; });
+        return '<li><a class="nav-link" href="#' + it.tabs[0].id + '"' + (cur ? ' aria-current="page"' : '') + '><span>' + esc(it.label) + '</span>' +
+          (it.tabs[0].id === 'painel' && warn ? '<span class="nav-badge" title="Pendências de conformidade">' + warn + '</span>' : '') + '</a></li>';
       }).join('') + '</ul>';
+      if (!sec.label) return items;
+      return '<button class="nav-title nav-toggle" type="button" data-action="nav-toggle" data-sec="' + esc(sec.label) + '" aria-expanded="' + (open ? 'true' : 'false') + '"><span>' + esc(sec.label) + '</span><span aria-hidden="true">' + (open ? '▾' : '▸') + '</span></button>' + (open ? items : '');
     }).join('');
+  }
+  /* Separadores das páginas parentes da página actual (só as que o perfil pode ver). */
+  function tabsBar() {
+    var found = null;
+    navModel().forEach(function (sec) { sec.items.forEach(function (it) { if (it.tabs.some(function (p) { return p.id === currentPage; })) found = it; }); });
+    if (!found || found.tabs.length < 2) return '';
+    return '<nav class="tabs no-print" aria-label="' + esc(found.label) + '">' + found.tabs.map(function (p) {
+      return '<a href="#' + p.id + '"' + (p.id === currentPage ? ' aria-current="page"' : '') + '>' + esc(p.label) + '</a>';
+    }).join('') + '</nav>';
   }
   function renderTop() {
     $('#sel-company').innerHTML = state.companies.map(function (c) { return '<option value="' + esc(c.id) + '"' + (c.id === state.current ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('');
@@ -3649,7 +3703,7 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
     if (!ui.year) ui.year = C().fiscalYear;
     var page = pageById(currentPage) || PAGES[0];
     if (!canRead(page)) { currentPage = firstPage(); page = pageById(currentPage); }
-    $('#main').innerHTML = page.render();
+    $('#main').innerHTML = (ui.kiosk ? '' : tabsBar()) + page.render();
     renderNav(); renderTop();
     document.title = page.label + ' · SisCont Angola';
     var f = $('#main form[data-live]');
