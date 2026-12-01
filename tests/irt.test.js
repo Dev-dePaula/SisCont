@@ -111,3 +111,21 @@ test('Tabelas versionadas: usa a vigente no mês', () => {
   assert.equal(Core.irtTableFor(d, '2026-12').label, 'Lei n.º 14/25 (OGE 2026), Grupo A');
   assert.equal(Core.irtTableFor(d, '2027-01').label, 'Hipotética 2027');
 });
+
+test('Folha de ponto: uma linha por dia, estados e totais', () => {
+  const d = D();
+  d.employees = [{ id: 'e1', name: 'Teste', admission: '2026-01-01' }];
+  d.attendance = [{ id: 'a1', empId: 'e1', date: '2026-06-02', in: '08:00', out: '18:00', worked: 9, late: 0, ot: 1, ot75: 0, kind: 'util' }];
+  d.leaves = [{ empId: 'e1', type: 'doenca', start: '2026-06-03', end: '2026-06-03' }];
+  d.vacations = [{ empId: 'e1', status: 'aprovada', start: '2026-06-04', end: '2026-06-04' }];
+  const ts = Core.timesheet(d, 'e1', '2026-06');
+  assert.equal(ts.rows.length, 30);
+  assert.equal(ts.totals.days, 1);
+  assert.equal(ts.totals.worked, 9);
+  assert.equal(ts.totals.ot, 1);
+  const by = (iso) => ts.rows.find(r => r.date === iso);
+  assert.equal(by('2026-06-03').note, 'Doença');
+  assert.equal(by('2026-06-04').note, 'Férias');
+  assert.equal(by('2026-06-06').note, 'Descanso');
+  assert.equal(by('2026-06-05').note, 'Sem registo');
+});

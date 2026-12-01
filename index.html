@@ -1386,6 +1386,24 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
     d.attendance.splice(i, 1);
     audit(d, ctx, 'Assiduidade removida', id);
   };
+  /* Folha de ponto mensal de um colaborador: uma linha por dia do mês, com o estado do dia. */
+  Core.timesheet = function (d, empId, month) {
+    var e = Core.findEmployee(d, empId), last = Core.lastDayOfMonth(month), rows = [];
+    var tot = { days: 0, worked: 0, late: 0, ot: 0, ot75: 0 };
+    var WD = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+    for (var x = month + '-01'; x <= last; x = Core.addDays(x, 1)) {
+      var kind = Core.dayKind(d, x), a = d.attendance.find(function (r) { return r.empId === empId && r.date === x; });
+      var lv = (d.leaves || []).find(function (l) { return l.empId === empId && x >= l.start && x <= l.end; });
+      var vc = (d.vacations || []).find(function (v) { return v.empId === empId && v.status === 'aprovada' && x >= v.start && x <= v.end; });
+      var out = e && (x < e.admission || (e.termination && x > e.termination.date));
+      var note = out ? 'Fora do vínculo' : vc ? 'Férias' : lv ? ((Core.LEAVE_TYPES.find(function (t) { return t.id === lv.type; }) || {}).name || 'Licença') : kind === 'feriado' ? 'Feriado' : kind === 'descanso' ? 'Descanso' : a ? '' : 'Sem registo';
+      var r = { date: x, weekday: WD[parseISO(x).getDay()], kind: kind, in: a ? a.in : '', out: a ? a.out : '', worked: a ? a.worked : 0, late: a ? a.late : 0, ot: a ? a.ot : 0, ot75: a ? a.ot75 : 0, note: note };
+      if (a) { tot.days++; tot.worked += a.worked; tot.late += a.late; tot.ot += a.ot; tot.ot75 += a.ot75; }
+      rows.push(r);
+    }
+    tot.worked = round2(tot.worked); tot.ot = round2(tot.ot); tot.ot75 = round2(tot.ot75);
+    return { empId: empId, month: month, rows: rows, totals: tot };
+  };
   Core.attendanceSummary = function (d, empId, month, until) {
     var e = Core.findEmployee(d, empId), first = month + '-01', last = Core.lastDayOfMonth(month), h = hrp(d.params);
     var recs = d.attendance.filter(function (a) { return a.empId === empId && a.date.slice(0, 7) === month; });
@@ -2832,11 +2850,26 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
   }
 
   /* ----- Assiduidade ----- */
+  /* Folha de ponto para imprimir: uma linha por dia, totais e espaço para assinaturas. */
+  function timesheetHTML(e, m) {
+    var d = D(), c = C(), ts = Core.timesheet(d, e.id, m), t = ts.totals;
+    var rows = ts.rows.map(function (r) {
+      var dim = r.kind !== 'util' || (r.note && !r.in && r.note !== 'Sem registo');
+      return '<tr' + (dim ? ' class="muted"' : '') + '><td>' + fdate(r.date).slice(0, 5) + '</td><td>' + r.weekday + '</td><td>' + esc(r.in || '') + '</td><td>' + esc(r.out || '') + '</td><td class="num">' + (r.worked || '') + '</td><td class="num">' + (r.late || '') + '</td><td class="num">' + (r.ot || '') + '</td><td class="num">' + (r.ot75 || '') + '</td><td>' + esc(r.note) + '</td><td></td></tr>';
+    });
+    return '<div class="doc"><div class="doc-top"><div><div class="doc-title">Folha de ponto · ' + esc(m.slice(5) + '/' + m.slice(0, 4)) + '</div>' +
+      '<div class="doc-meta"><span>' + esc(c.name) + ' · NIF ' + esc(c.nif) + '</span></div></div>' +
+      '<div class="doc-meta"><span>Colaborador: <strong>' + esc(e.name) + '</strong></span><span>Cargo: ' + esc(e.position || '—') + (e.dept ? ' · ' + esc(e.dept) : '') + '</span><span>Admissão: ' + fdate(e.admission) + '</span></div></div>' +
+      table([['Dia'], [''], ['Entrada'], ['Saída'], ['Horas', true], ['Atraso (min)', true], ['H. extra', true], ['H. desc./feriado', true], ['Observação'], ['Rubrica']], rows) +
+      '<div class="summary"><div class="row"><span>Dias com presença</span><span class="num">' + t.days + '</span></div><div class="row"><span>Horas trabalhadas</span><span class="num">' + t.worked + '</span></div><div class="row"><span>Atrasos (min)</span><span class="num">' + t.late + '</span></div><div class="row"><span>Horas extra (dias úteis)</span><span class="num">' + t.ot + '</span></div><div class="row"><span>Horas em descanso/feriado</span><span class="num">' + t.ot75 + '</span></div></div>' +
+      '<div class="grid g3" style="margin-top:36px"><div>_______________________<br><small>O colaborador</small></div><div>_______________________<br><small>O responsável directo</small></div><div>_______________________<br><small>Recursos Humanos</small></div></div>' +
+      '<div class="actions no-print"><button class="btn" type="button" data-action="print-doc">Imprimir</button><button class="btn btn-primary" type="button" data-action="close-dialog">Fechar</button></div></div>';
+  }
   function pageAssid() {
     var d = D(), t = today(), m = ui.attMonth || t.slice(0, 7), act = activeEmps(), h = Core.hrParams(d.params);
     var sum = act.map(function (e) {
       var s = Core.attendanceSummary(d, e.id, m, t);
-      return '<tr><td>' + esc(e.name) + '</td><td class="num">' + s.days + ' / ' + s.expected + '</td><td class="num">' + s.absent + '</td><td class="num">' + s.late + ' min</td><td class="num">' + s.ot + '</td><td class="num">' + s.ot75 + '</td><td class="num">' + s.rate + '%</td><td>' + (s.otWarn ? pill('warn', 'Acima de ' + h.otMaxMonth + ' h') : '') + '</td></tr>';
+      return '<tr><td>' + esc(e.name) + '</td><td class="num">' + s.days + ' / ' + s.expected + '</td><td class="num">' + s.absent + '</td><td class="num">' + s.late + ' min</td><td class="num">' + s.ot + '</td><td class="num">' + s.ot75 + '</td><td class="num">' + s.rate + '%</td><td>' + (s.otWarn ? pill('warn', 'Acima de ' + h.otMaxMonth + ' h') : '') + '</td><td><button class="btn" type="button" data-action="timesheet" data-id="' + esc(e.id) + '" data-month="' + esc(m) + '">Folha de ponto</button></td></tr>';
     });
     var recs = d.attendance.filter(function (a) { return a.date.slice(0, 7) === m; }).sort(function (a, b) { return a.date < b.date ? 1 : -1; }).map(function (a) {
       return '<tr><td>' + esc(refName('employees', a.empId)) + '</td><td>' + fdate(a.date) + '</td><td>' + (a.kind === 'util' ? 'Dia útil' : a.kind === 'feriado' ? 'Feriado' : 'Descanso') + '</td><td>' + a.in + ' – ' + a.out + '</td><td class="num">' + a.worked + '</td><td class="num">' + a.late + '</td><td class="num">' + (a.ot + a.ot75) + '</td><td><div class="row-actions"><button class="btn btn-sm" type="button" data-action="del-att" data-id="' + esc(a.id) + '">Remover</button></div></td></tr>';
@@ -2847,7 +2880,7 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
     return pgHead('Assiduidade e horas extra', 'Registo de entradas e saídas. O sistema calcula atrasos (face a ' + h.startTime + '), horas extra em dias úteis (acima de ' + h.dayHours + ' h, com ' + h.lunchHours + ' h de almoço descontada) e trabalho em descanso ou feriado. Os valores alimentam a folha de pagamento.',
       '<label class="inline">Mês <input type="month" data-change="attmonth" value="' + esc(m) + '"></label>') +
       '<div class="hint warn">Acréscimos de ' + h.otRate1 + '% até ' + h.otTier1Hours + ' h/mês e ' + h.otRate2 + '% acima, e ' + h.otRate2 + '% em descanso ou feriado. Os limites de ' + h.otMaxDay + ' h/dia, ' + h.otMaxMonth + ' h/mês e ' + h.otMaxYear + ' h/ano são de referência e estão a confirmar. Dias sem registo contam como ausência, a menos que haja férias ou licença.</div>' +
-      card('Resumo de ' + m, table([['Colaborador'], ['Presenças / esperadas', true], ['Ausências', true], ['Atrasos', true], ['H. extra ' + h.otRate1 + '–' + h.otRate2 + '%', true], ['H. descanso/feriado', true], ['Assiduidade', true], ['']], sum, '', 'Sem colaboradores.')) +
+      card('Resumo de ' + m, table([['Colaborador'], ['Presenças / esperadas', true], ['Ausências', true], ['Atrasos', true], ['H. extra ' + h.otRate1 + '–' + h.otRate2 + '%', true], ['H. descanso/feriado', true], ['Assiduidade', true], [''], ['']], sum, '', 'Sem colaboradores.')) +
       card('Registar presença', form) + card('Registos do mês', table([['Colaborador'], ['Data'], ['Dia'], ['Horário'], ['Horas', true], ['Atraso (min)', true], ['H. extra', true], ['']], recs, '', 'Sem registos neste mês.'));
   }
 
@@ -3304,6 +3337,7 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
   HRU.click = function (a, el, id, d) {
     var m = el.dataset.month;
     switch (a) {
+      case 'timesheet': { var et = Core.findEmployee(d, id); if (et) openDialog('Folha de ponto · ' + et.name, timesheetHTML(et, m), true); break; }
       case 'ficha': { var e = Core.findEmployee(d, id); if (e) openDialog('Ficha · ' + e.name, fichaHTML(e), true); break; }
       case 'copy-contract': { var ec = Core.findEmployee(d, id); if (ec) copyText(Core.contractText(d, C(), ec), 'Minuta de contrato'); break; }
       case 'copy-declaration': { var ed = Core.findEmployee(d, id); if (ed) copyText(Core.serviceDeclaration(d, C(), ed, fdate(today())), 'Declaração de serviço'); break; }
