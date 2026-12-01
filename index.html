@@ -202,6 +202,9 @@ dialog::backdrop { background: rgba(8, 14, 20, .55); }
   h1 { font-size: 24px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+.kiosk .sidebar, .kiosk .topbar, .kiosk .banner { display: none !important; }
+.kiosk .app { display: block; }
+.kiosk #main { max-width: 640px; margin: 0 auto; padding: 24px 16px; }
 @media print {
   .sidebar, .topbar, .banner, .no-print, #toasts { display: none !important; }
   .app { display: block; }
@@ -2931,6 +2934,10 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
       '<div style="align-self:end"><button class="btn btn-primary" type="submit" style="width:100%;font-size:18px">Marcar ponto</button></div></div></form>' +
       '<p class="muted">A primeira marcação do dia é a entrada, a segunda a saída, e assim por diante. A hora é a do dispositivo. Simulação de relógio: em produção a hora vem do servidor.</p>';
     var out = pgHead('Relógio de ponto', 'Registe a entrada e a saída com o código e o PIN. A presença é criada e actualizada automaticamente em Assiduidade e na folha de ponto.') + card('Marcar ponto', kiosk);
+    if (ui.kiosk) return out + '<p class="muted" style="text-align:center"><a href="#ponto">Sair do modo quiosque</a></p>';
+    var url = location.href.split('#')[0] + '#quiosque';
+    out += card('Endereço do relógio', '<p>Abra este endereço no computador, tablet ou telemóvel da entrada. Mostra só o relógio, sem menus.</p><p class="mono" style="word-break:break-all">' + esc(url) + '</p><div class="actions"><a class="btn btn-primary" href="#quiosque" target="_blank" rel="noopener">Abrir o relógio em ecrã inteiro</a></div>' +
+      '<p class="muted">Os dados ficam no navegador onde o endereço é aberto. Para a demonstração, abra no mesmo navegador do sistema: as marcações aparecem aqui ao actualizar. Num dispositivo diferente, o relógio usa os seus próprios dados de demonstração.</p>');
     if (canSee) {
       var rows = (d.punches || []).filter(function (p) { return p.date === np.date; }).sort(function (a, b) { return a.time < b.time ? 1 : -1; }).map(function (p) { return '<tr><td>' + esc(refName('employees', p.empId)) + '</td><td class="mono">' + esc(p.time) + '</td><td>' + esc(p.source) + '</td></tr>'; });
       out += card('Marcações de hoje', table([['Colaborador'], ['Hora'], ['Origem']], rows, '', 'Ainda sem marcações hoje.'));
@@ -3651,6 +3658,9 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
   }
   function route() {
     var id = (location.hash || '').replace('#', '');
+    ui.kiosk = id === 'quiosque'; /* #quiosque: relógio de ponto em ecrã inteiro, sem menus */
+    document.body.classList.toggle('kiosk', ui.kiosk);
+    if (ui.kiosk) id = 'ponto';
     currentPage = pageById(id) ? id : firstPage();
     render();
     window.scrollTo(0, 0);
@@ -3854,6 +3864,18 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px;
     else if (k === 'filter') { ui.filter = t.value; render(); var inp = $('[data-change=filter]'); if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); } }
   });
   window.addEventListener('hashchange', route);
+  /* Vários separadores no mesmo navegador (sistema + relógio): recarrega os dados quando outro separador grava,
+     para um separador não apagar as marcações feitas no outro. */
+  window.addEventListener('storage', function (ev) {
+    if (ev.key !== KEY || !ev.newValue) return;
+    try {
+      var fresh = load(); if (!fresh || !fresh.data) return;
+      fresh.role = state.role; fresh.theme = state.theme; fresh.empId = state.empId;
+      state = fresh;
+      var a = document.activeElement, typing = a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName);
+      if (!typing && !document.querySelector('dialog[open]')) render();
+    } catch (e) { /* ignora */ }
+  });
 
   /* ---------- arranque ---------- */
   (async function boot() {
